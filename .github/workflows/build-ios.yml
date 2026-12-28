@@ -3,7 +3,9 @@ name: Build Unsigned iOS IPA
 
 on:
   push:
-    branches: ["main"]
+    branches:
+      - main
+
   workflow_dispatch:
 
 permissions:
@@ -11,45 +13,94 @@ permissions:
 
 jobs:
   build-ios:
-    name: Build NotaNova Unsigned IPA
-    runs-on: macos-latest
+    name: NotaNova iOS Unsigned IPA
+    runs-on: macos-15
     timeout-minutes: 180
 
     steps:
-      # 1. Checkout
+
+      # ==========================================
+      # 1. Checkout Repository
+      # ==========================================
+
       - name: Checkout Repository
         uses: actions/checkout@v4
         with:
           lfs: true
           fetch-depth: 0
 
-      # 2. Check Xcode
-      - name: Check Xcode
+      # ==========================================
+      # 2. Check macOS Runner
+      # ==========================================
+
+      - name: Check Runner Environment
         run: |
+          echo "================================"
+          echo "Runner Information"
+          echo "================================"
+
+          uname -a
+          sw_vers
+
+          echo "================================"
+          echo "Disk Space"
+          echo "================================"
+
+          df -h
+
+          echo "================================"
+          echo "Xcode Version"
+          echo "================================"
+
           xcodebuild -version
+
+          echo "================================"
+          echo "Xcode Path"
+          echo "================================"
+
           xcode-select -p
 
-      # 3. Build Unity iOS Project
-      # 不再使用 unity-activate@v2
+      # ==========================================
+      # 3. Cache Unity Library
+      # ==========================================
+
+      - name: Cache Unity Library
+        uses: actions/cache@v4
+        with:
+          path: Library
+          key: Unity-iOS-6000.7.1f1-${{ hashFiles('Assets/**', 'Packages/**', 'ProjectSettings/**') }}
+          restore-keys: |
+            Unity-iOS-6000.7.1f1-
+
+      # ==========================================
+      # 4. Activate and Build Unity
+      # ==========================================
+
       - name: Export Xcode Project
         uses: game-ci/unity-builder@v6
+
         env:
           UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
           UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
           UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+
         with:
           targetPlatform: iOS
           unityVersion: 6000.7.1f1
+          projectPath: .
           buildsPath: build
           buildName: NotaNova
+          allowDirtyBuild: true
 
-      # 4. Build Unsigned IPA
-      - name: Build Unsigned IPA
+      # ==========================================
+      # 5. Locate Xcode Project
+      # ==========================================
+
+      - name: Locate Xcode Project
+        id: locate
         shell: bash
         run: |
           set -euo pipefail
-
-          echo "Searching for Unity Xcode project..."
 
           PROJECT_PATH=$(find build \
             -type d \
@@ -57,26 +108,45 @@ jobs:
             -print -quit)
 
           if [ -z "$PROJECT_PATH" ]; then
-            echo "::error::Unity-iPhone.xcodeproj not found"
-            find build -maxdepth 5 -print
+            echo "::error::Unity Xcode project not found"
+            find build -maxdepth 6 -print
             exit 1
           fi
 
           PROJECT_DIR=$(dirname "$PROJECT_PATH")
 
-          echo "Project: $PROJECT_PATH"
+          echo "project_path=$PROJECT_PATH" >> "$GITHUB_OUTPUT"
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
 
-          # Select workspace or project
-          if [ -d "$PROJECT_DIR/Unity-iPhone.xcworkspace" ]; then
-            TARGET_FLAG=(-workspace "$PROJECT_DIR/Unity-iPhone.xcworkspace")
+          echo "Found project:"
+          echo "$PROJECT_PATH"
+
+      # ==========================================
+      # 6. Build Unsigned iOS Application
+      # ==========================================
+
+      - name: Build Unsigned iOS App
+        shell: bash
+        env:
+          PROJECT_DIR: ${{ steps.locate.outputs.project_dir }}
+          PROJECT_PATH: ${{ steps.locate.outputs.project_path }}
+        run: |
+          set -euo pipefail
+
+          DERIVED_DATA="$RUNNER_TEMP/NotaNovaDerivedData"
+
+          WORKSPACE="$PROJECT_DIR/Unity-iPhone.xcworkspace"
+
+          if [ -d "$WORKSPACE" ]; then
+            TARGET_FLAG=(-workspace "$WORKSPACE")
           else
             TARGET_FLAG=(-project "$PROJECT_PATH")
           fi
 
-          # Xcode build output
-          DERIVED_DATA="$RUNNER_TEMP/NotaNovaDerivedData"
+          echo "================================"
+          echo "Building Unsigned iOS App"
+          echo "================================"
 
-          # Build without code signing
           xcodebuild \
             "${TARGET_FLAG[@]}" \
             -scheme Unity-iPhone \
@@ -91,22 +161,31 @@ jobs:
             DEVELOPMENT_TEAM="" \
             build
 
-          # Find compiled application
-          APP_PATH=$(find \
-            "$DERIVED_DATA/Build/Products/Release-iphoneos" \
+          echo "================================"
+          echo "Searching for APP"
+          echo "================================"
+
+          APP_DIR="$DERIVED_DATA/Build/Products/Release-iphoneos"
+
+          APP_PATH=$(find "$APP_DIR" \
             -maxdepth 1 \
             -type d \
             -name "*.app" \
             -print -quit)
 
           if [ -z "$APP_PATH" ]; then
-            echo "::error::Compiled .app not found"
+            echo "::error::Compiled APP not found"
+            ls -la "$APP_DIR" || true
             exit 1
           fi
 
-          echo "Found app: $APP_PATH"
+          echo "APP found:"
+          echo "$APP_PATH"
 
-          # Package IPA
+          # ======================================
+          # 7. Package IPA
+          # ======================================
+
           PACKAGE_DIR="$RUNNER_TEMP/NotaNovaIPA"
 
           mkdir -p "$PACKAGE_DIR/Payload"
@@ -115,17 +194,42 @@ jobs:
 
           cd "$PACKAGE_DIR"
 
-          zip -qry "$GITHUB_WORKSPACE/NotaNova_Unsigned.ipa" Payload
+          zip -qry \
+            "$GITHUB_WORKSPACE/NotaNova_Unsigned.ipa" \
+            Payload
 
-          echo "IPA generated successfully"
+          echo "================================"
+          echo "IPA Generated"
+          echo "================================"
 
           ls -lh "$GITHUB_WORKSPACE/NotaNova_Unsigned.ipa"
 
-      # 5. Upload IPA
+          unzip -l "$GITHUB_WORKSPACE/NotaNova_Unsigned.ipa"
+
+      # ==========================================
+      # 8. Upload IPA
+      # ==========================================
+
       - name: Upload Unsigned IPA
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: NotaNova-Unsigned-iOS
           path: NotaNova_Unsigned.ipa
           if-no-files-found: error
           retention-days: 14
+
+      # ==========================================
+      # 9. Upload Diagnostic Logs
+      # ==========================================
+
+      - name: Upload Build Diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: NotaNova-Build-Diagnostics
+          path: |
+            build/
+            ${{ runner.temp }}/NotaNovaDerivedData/Logs/
+          if-no-files-found: ignore
+          retention-days: 7
